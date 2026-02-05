@@ -2,8 +2,8 @@ from is_wire.core import Message, StatusCode, Status, Subscription, Channel
 from is_msgs.common_pb2 import Pose, Position, Orientation
 from google.protobuf.wrappers_pb2 import FloatValue
 from is_msgs.image_pb2 import ObjectAnnotations
-from functions import point2world, angle
-from .AngleHistory import AngleHistory
+from functions import point2world, angle_between
+from .Kalman import PoseKalman
 from .Connection import Connection
 import numpy as np
 import threading
@@ -11,6 +11,11 @@ import time
 import os
 
 CONFIDENCE = os.environ.get("conf", 0.997)
+EPS = 1e-6
+
+def normalize_angle(angle: float) -> float:
+    """Normalize angle to (-pi, pi]."""
+    return (angle + np.pi) % (2 * np.pi) - np.pi
 
 class Threading:
     """
@@ -25,21 +30,18 @@ class Threading:
     """
 
     def __init__(self, connection: Connection, parameters: dict):
-        """
-        Initializes the thread manager.
-
-        Args:
-            connection (Connection): Object managing the broker connection.
-            parameters (dict): Camera calibration parameters.
-            log (Logger): Logger instance for recording messages.
-        """
-        self.angle = AngleHistory(max_history=10, max_age_seconds=10)
+        self.pose_filter = PoseKalman(
+            process_variance=(0.05, 0.05, 0.1, 0.5, 0.5, 1.0),
+            measurement_variance=(0.05, 0.05, 2.0)
+        )
         self.connection = connection
         self.log = connection.log
         self.parameters = parameters
         self._last_keypoints = {}
         self._last_pose = Pose()
-        self.keypoints_event = {cam_id: threading.Event() for cam_id in parameters.keys()}
+        self.keypoints_event = {
+            cam_id: threading.Event() for cam_id in parameters.keys()
+        }
         self.pose_event = threading.Event()
         self.lock = threading.Lock()
 
@@ -121,7 +123,7 @@ class Threading:
             Dict[int, ObjectAnnotations]: Last stored keypoints for each camera.
         """
         with self.lock:
-            return self._last_keypoints
+            return dict(self._last_keypoints)
 
     def define_pose(self, minutes: FloatValue) -> None:
         """Continuously calculates and updates Tiffany's pose using keypoints from multiple cameras.
@@ -135,41 +137,79 @@ class Threading:
         start_time = time.time()
         self.log.info(f"Starting pose calculation for {duration_seconds / 60:.2f} minutes.")
         last_pose_time = 0.0
+        
         while time.time() - start_time < duration_seconds:
             if time.time() - last_pose_time > 5.0:
                 self.set_last_pose(Pose())
             keypoints = self.get_last_keypoints()
+            
             if len(keypoints) < 2:
-                continue  # Need at least two cameras
-
-            # Extract center and front points from recent keypoints
-            kp_center = {cam_id: (kp.objects[0].keypoints[0].position.x,
-                                kp.objects[0].keypoints[0].position.y)
-                        for cam_id, (kp, ts) in keypoints.items()
-                        if time.time() - ts < 5.0}
-            kp_front = {cam_id: (kp.objects[0].keypoints[1].position.x,
-                                kp.objects[0].keypoints[1].position.y)
-                        for cam_id, (kp, ts) in keypoints.items()
-                        if time.time() - ts < 5.0}
-
-            if len(kp_center) < 2 or len(kp_front) < 2:
+                time.sleep(0.01)
                 continue
+            
+            now = time.time()
 
-            # Convert image points to world coordinates
-            Xw_center = np.round(point2world(self.parameters, kp_center), 3)
-            Xw_front = np.round(point2world(self.parameters, kp_front), 3)
+            kp_center = {}
+            kp_front = {}
 
-            # Compute vector and angle
-            vTiffany = Xw_front[:2] - Xw_center[:2]
-            _, angle_deg, _ = self.angle.add_and_check(angle(np.array([1, 0]), vTiffany), timestamp=time.time())
+            for cam_id, (kp, ts) in keypoints.items():
+                if now - ts > 5.0:
+                    continue
 
-            # Update pose
+                obj = kp.objects[0]
+                if (
+                    obj.keypoints[0].score > CONFIDENCE and
+                    obj.keypoints[1].score > CONFIDENCE
+                ):
+                    kp_center[cam_id] = (
+                        obj.keypoints[0].position.x,
+                        obj.keypoints[0].position.y
+                    )
+                    kp_front[cam_id] = (
+                        obj.keypoints[1].position.x,
+                        obj.keypoints[1].position.y
+                    )
+
+            valid_measurement = (
+                len(kp_center) >= 2 and
+                len(kp_front) >= 2
+            )
+            if valid_measurement:
+                Xc = np.asarray(point2world(self.parameters, kp_center), dtype=np.float64)
+                Xf = np.asarray(point2world(self.parameters, kp_front), dtype=np.float64)
+
+                v = Xf[:2] - Xc[:2]
+                norm_v = np.linalg.norm(v)
+
+                if norm_v < EPS:
+                    valid_measurement = False
+                else:
+                    measured_yaw = angle_between(np.array([1.0, 0.0]), v)
+                    measured_yaw = normalize_angle(measured_yaw)
+            if valid_measurement:
+                x, y, yaw, vx, vy, yaw_rate = self.pose_filter.step(
+                    (Xc[0], Xc[1], measured_yaw),
+                    timestamp=time.time()
+                )
+            else:
+                x, y, yaw, vx, vy, yaw_rate = self.pose_filter.step(
+                    measurement=None,
+                    timestamp=time.time()
+                )
+            z = float(Xc[2])
+            
             pose = Pose(
-                position=Position(x=Xw_center[0], y=Xw_center[1], z=Xw_center[2]),
-                orientation=Orientation(yaw=angle_deg)
+                position=Position(
+                    x=float(x),
+                    y=float(y),
+                    z=z
+                ),
+                orientation=Orientation(
+                    yaw=float(yaw)
+                )
             )
             self.set_last_pose(pose)
-            last_pose_time = time.time()
+            last_pose_time = now
 
         self.log.info("Pose calculation finished.")
         self.set_last_pose(Pose())

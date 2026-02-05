@@ -1,32 +1,35 @@
 import numpy as np
 
-def angle(v1: np.ndarray, v2: np.ndarray) -> float:
+def angle_between(v1: np.ndarray, v2: np.ndarray) -> float:
     """
-    Computes the 2D angle in degrees between two vectors with orientation.
+    Computes the signed 2D angle between two vectors using atan2.
 
-    The angle is measured from `v1` to `v2` in the 2D plane.  
-    If the determinant is negative, the function interprets it as a clockwise angle.
+    The angle is measured from v1 to v2, counter-clockwise positive.
 
     Args:
-        v1 (np.ndarray): First 2D vector (e.g., reference vector).
-        v2 (np.ndarray): Second 2D vector (e.g., target vector).
+        v1 (np.ndarray): Reference 2D vector.
+        v2 (np.ndarray): Target 2D vector.
 
     Returns:
-        float: Angle in degrees between 0 and 360, measured from `v1` to `v2`.
+        float: Angle in radians in the range (-pi, pi].
     """
-    # Compute dot product and norms
-    dot_product = np.dot(v1, v2)
-    norm_v1 = np.linalg.norm(v1)
-    norm_v2 = np.linalg.norm(v2)
+    v1 = v1.astype(np.float64)
+    v2 = v2.astype(np.float64)
 
-    # Compute cosine of angle and clip to [-1, 1] to avoid numerical errors
-    cos_theta = np.clip(dot_product / (norm_v1 * norm_v2), -1.0, 1.0)
-    theta_rad = np.arccos(cos_theta)
-    theta_deg = np.degrees(theta_rad)
+    dot = np.dot(v1, v2)
+    det = v1[0] * v2[1] - v1[1] * v2[0]
 
-    # Determine the orientation using the 2D cross product (determinant)
-    determinant = v1[0] * v2[1] - v1[1] * v2[0]
-    if determinant < 0:
-        theta_deg = 360 - theta_deg
+    return np.arctan2(det, dot)
 
-    return theta_deg
+
+def angle_between_deg(v1: np.ndarray, v2: np.ndarray) -> float:
+    """
+    Computes the signed 2D angle between two vectors in degrees.
+
+    Returns:
+        float: Angle in degrees in the range [0, 360).
+    """
+    theta = angle_between(v1, v2)
+    theta_deg = np.degrees(theta)
+
+    return theta_deg % 360.0
